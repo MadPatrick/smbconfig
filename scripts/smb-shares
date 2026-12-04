@@ -25,6 +25,16 @@ validate_path() {
   fi
 }
 
+# Only folders below these roots may be created or exported
+validate_share_root() {
+  local real
+  real=$(realpath -m -- "$1")
+  if ! [[ "$real" =~ ^/(media|mnt|srv|home)/. ]]; then
+    echo "Pad niet toegestaan (alleen onder /media, /mnt, /srv of /home): $1" >&2
+    exit 1
+  fi
+}
+
 case "$CMD" in
   create)
     validate_name "${2:-}"
@@ -38,6 +48,7 @@ case "$CMD" in
       getent group "$GROUP_NAME" >/dev/null
     fi
 
+    validate_share_root "$SHARE_PATH"
     mkdir -p "$SHARE_PATH"
     if [[ "$GROUP_NAME" != "none" ]]; then
       chown root:"$GROUP_NAME" "$SHARE_PATH"

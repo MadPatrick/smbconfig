@@ -9,6 +9,7 @@ set -euo pipefail
 
 CMD="${1:-}"
 EXPORTS_FILE="/etc/exports"
+LOCK_FILE="/run/lock/smbadmin-exports.lock"
 SAFE_PATH='^/[a-zA-Z0-9._/\-]{1,240}$'
 SAFE_CLIENT='^(\*|[a-zA-Z0-9.*/:_-]{1,128})$'
 SAFE_OPTIONS='^[a-zA-Z0-9,=_]{1,256}$'
@@ -20,11 +21,36 @@ validate_path() {
   fi
 }
 
+# One or more space separated clients
 validate_client() {
-  if ! [[ "${1:-}" =~ $SAFE_CLIENT ]]; then
+  local c list
+  read -ra list <<< "${1:-}"
+  if [[ ${#list[@]} -eq 0 || "${1:-}" == *$'\n'* ]]; then
     echo "Ongeldige client: ${1:-}" >&2
     exit 1
   fi
+  for c in "${list[@]}"; do
+    if ! [[ "$c" =~ $SAFE_CLIENT ]]; then
+      echo "Ongeldige client: $c" >&2
+      exit 1
+    fi
+  done
+}
+
+# Only folders below these roots may be created or exported
+validate_share_root() {
+  local real
+  real=$(realpath -m -- "$1")
+  if ! [[ "$real" =~ ^/(media|mnt|srv|home)/. ]]; then
+    echo "Pad niet toegestaan (alleen onder /media, /mnt, /srv of /home): $1" >&2
+    exit 1
+  fi
+}
+
+# Serialise writers so parallel requests cannot overwrite each other
+lock_exports() {
+  exec 9>"${LOCK_FILE}"
+  flock 9
 }
 
 validate_options() {
@@ -41,32 +67,37 @@ reload_nfs() {
 case "$CMD" in
   list)
     python3 - <<'PY'
-import json, re, os
+import json, os, re
 
 EXPORTS_FILE = "/etc/exports"
 
-result = []
+entries = {}
 if os.path.exists(EXPORTS_FILE):
     with open(EXPORTS_FILE, encoding="utf-8", errors="replace") as f:
         for line in f:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            parts = stripped.split()
+            parts = line.split("#", 1)[0].split()
             if not parts:
                 continue
-            path = parts[0]
-            client = ""
-            options = ""
-            if len(parts) >= 2:
-                rest = parts[1]
-                m = re.match(r'^([^(]*)\(([^)]*)\)$', rest)
-                if m:
-                    client = m.group(1) or "*"
-                    options = m.group(2)
+            entry = entries.setdefault(parts[0], {"clients": [], "complex": False})
+            for token in parts[1:]:
+                m = re.match(r'^([^()]*)(?:\(([^()]*)\))?$', token)
+                if not m or token.startswith("-") or token == "\\":
+                    entry["complex"] = True
+                    entry["clients"].append((token, ""))
                 else:
-                    client = rest
-            result.append({"path": path, "client": client, "options": options})
+                    entry["clients"].append((m.group(1) or "*", m.group(2) or ""))
+
+result = []
+for path, entry in entries.items():
+    clients = entry["clients"]
+    mixed = entry["complex"] or len({o for _, o in clients}) > 1
+    if mixed:
+        client = " ".join(f"{c}({o})" if o else c for c, o in clients)
+        options = ""
+    else:
+        client = " ".join(c for c, _ in clients)
+        options = clients[0][1] if clients else ""
+    result.append({"path": path, "client": client, "options": options, "mixed": mixed})
 
 print(json.dumps(result))
 PY
@@ -80,18 +111,33 @@ PY
     NFS_CLIENT="$3"
     NFS_OPTIONS="$4"
 
+    validate_share_root "$NFS_PATH"
+    lock_exports
+
     # Check if path already exists in exports
     if grep -qE "^[[:space:]]*${NFS_PATH}([[:space:]]|$)" "$EXPORTS_FILE" 2>/dev/null; then
       echo "Export bestaat al: $NFS_PATH" >&2
       exit 1
     fi
 
-    mkdir -p "$NFS_PATH"
-    chown nobody:nogroup "$NFS_PATH"
-    chmod 777 "$NFS_PATH"
+    # Never change the permissions of a folder that already exists
+    if [[ ! -d "$NFS_PATH" ]]; then
+      mkdir -p "$NFS_PATH"
+      chown nobody:nogroup "$NFS_PATH"
+      chmod 777 "$NFS_PATH"
+    fi
 
     touch "$EXPORTS_FILE"
-    printf '\n%s\t%s(%s)\n' "$NFS_PATH" "$NFS_CLIENT" "$NFS_OPTIONS" >> "$EXPORTS_FILE"
+    read -ra CLIENTS <<< "$NFS_CLIENT"
+    {
+      printf '\n%s\t' "$NFS_PATH"
+      SEP=""
+      for c in "${CLIENTS[@]}"; do
+        printf '%s%s(%s)' "$SEP" "$c" "$NFS_OPTIONS"
+        SEP=" "
+      done
+      printf '\n'
+    } >> "$EXPORTS_FILE"
     reload_nfs
     ;;
 
@@ -102,13 +148,14 @@ PY
     NFS_PATH="$2"
     NFS_CLIENT="$3"
     NFS_OPTIONS="$4"
+    lock_exports
 
     python3 - "$NFS_PATH" "$NFS_CLIENT" "$NFS_OPTIONS" <<'PY'
 import sys, re
 from pathlib import Path
 
 path = sys.argv[1]
-client = sys.argv[2]
+clients = sys.argv[2].split()
 options = sys.argv[3]
 exports = Path("/etc/exports")
 
@@ -117,23 +164,34 @@ if not exports.exists():
     sys.exit(1)
 
 lines = exports.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-result = []
-found = False
-for line in lines:
-    stripped = line.strip()
-    if stripped and not stripped.startswith("#"):
-        parts = stripped.split()
-        if parts and parts[0] == path:
-            found = True
-            result.append(f"{path}\t{client}({options})\n")
-            continue
-    result.append(line)
+matches = []
+current = []
+for number, line in enumerate(lines):
+    parts = line.split("#", 1)[0].split()
+    if parts and parts[0] == path:
+        matches.append(number)
+        for token in parts[1:]:
+            m = re.match(r'^([^()]*)(?:\(([^()]*)\))?$', token)
+            if not m or token.startswith("-") or token == "\\":
+                current.append((token, None))
+            else:
+                current.append((m.group(1) or "*", m.group(2) or ""))
 
-if not found:
+if not matches:
     print(f"Export niet gevonden: {path}", file=sys.stderr)
     sys.exit(1)
+if any(o is None for _, o in current) or len({o for _, o in current}) > 1:
+    print(f"Verschillende opties per client voor {path}: pas /etc/exports handmatig aan", file=sys.stderr)
+    sys.exit(1)
 
-exports.write_text("".join(result), encoding="utf-8")
+# Unchanged: leave the file exactly as it is
+if current == [(c, options) for c in clients]:
+    sys.exit(0)
+
+lines[matches[0]] = path + "\t" + " ".join(f"{c}({options})" for c in clients) + "\n"
+for number in reversed(matches[1:]):
+    del lines[number]
+exports.write_text("".join(lines), encoding="utf-8")
 PY
     reload_nfs
     ;;
@@ -141,6 +199,7 @@ PY
   delete)
     validate_path "${2:-}"
     NFS_PATH="$2"
+    lock_exports
 
     python3 - "$NFS_PATH" <<'PY'
 import sys

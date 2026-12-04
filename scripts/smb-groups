@@ -17,6 +17,25 @@ validate_name() {
   fi
 }
 
+# Refuse system accounts and groups such as sudo, shadow or root
+require_regular_user() {
+  local uid
+  uid=$(id -u -- "$1" 2>/dev/null) || { echo "Gebruiker bestaat niet: $1" >&2; exit 1; }
+  if (( uid < 1000 || uid > 59999 )); then
+    echo "Systeemaccount mag niet worden gewijzigd: $1" >&2
+    exit 1
+  fi
+}
+
+require_regular_group() {
+  local gid
+  gid=$(getent group "$1" | cut -d: -f3) || { echo "Groep bestaat niet: $1" >&2; exit 1; }
+  if (( gid < 1000 || gid > 59999 )); then
+    echo "Systeemgroep mag niet worden gewijzigd: $1" >&2
+    exit 1
+  fi
+}
+
 case "$CMD" in
   list)
     python3 - <<'PY'
@@ -40,6 +59,7 @@ PY
     validate_name "${2:-}"
     GROUP_NAME="$2"
     getent group "$GROUP_NAME" >/dev/null || groupadd "$GROUP_NAME"
+    require_regular_group "$GROUP_NAME"
     ;;
 
   add-member)
@@ -47,8 +67,8 @@ PY
     validate_name "${3:-}"
     USER_NAME="$2"
     GROUP_NAME="$3"
-    id "$USER_NAME" >/dev/null
-    getent group "$GROUP_NAME" >/dev/null
+    require_regular_user "$USER_NAME"
+    require_regular_group "$GROUP_NAME"
     usermod -aG "$GROUP_NAME" "$USER_NAME"
     ;;
 
@@ -57,14 +77,15 @@ PY
     validate_name "${3:-}"
     USER_NAME="$2"
     GROUP_NAME="$3"
-    id "$USER_NAME" >/dev/null
-    getent group "$GROUP_NAME" >/dev/null
+    require_regular_user "$USER_NAME"
+    require_regular_group "$GROUP_NAME"
     gpasswd -d "$USER_NAME" "$GROUP_NAME"
     ;;
 
   delete)
     validate_name "${2:-}"
     GROUP_NAME="$2"
+    require_regular_group "$GROUP_NAME"
     groupdel "$GROUP_NAME"
     ;;
 
