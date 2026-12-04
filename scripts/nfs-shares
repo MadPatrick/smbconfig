@@ -9,7 +9,7 @@ set -euo pipefail
 
 CMD="${1:-}"
 EXPORTS_FILE="/etc/exports"
-LOCK_FILE="/run/lock/smbadmin-exports.lock"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-safe"
 SAFE_PATH='^/[a-zA-Z0-9._/\-]{1,240}$'
 SAFE_CLIENT='^(\*|[a-zA-Z0-9.*/:_-]{1,128})$'
 SAFE_OPTIONS='^[a-zA-Z0-9,=_]{1,256}$'
@@ -47,11 +47,6 @@ validate_share_root() {
   fi
 }
 
-# Serialise writers so parallel requests cannot overwrite each other
-lock_exports() {
-  exec 9>"${LOCK_FILE}"
-  flock 9
-}
 
 validate_options() {
   if ! [[ "${1:-}" =~ $SAFE_OPTIONS ]]; then
@@ -60,8 +55,17 @@ validate_options() {
   fi
 }
 
-reload_nfs() {
-  exportfs -ra 2>/dev/null || true
+# Install the edited file; put the old one back when exportfs rejects it
+commit_exports() {
+  local output
+  commit_edit
+  if ! output=$(exportfs -ra 2>&1); then
+    restore_backup
+    exportfs -ra >/dev/null 2>&1 || true
+    echo "exportfs keurt de wijziging af, de oude exports zijn teruggezet:" >&2
+    echo "$output" >&2
+    exit 1
+  fi
 }
 
 case "$CMD" in
@@ -112,7 +116,10 @@ PY
     NFS_OPTIONS="$4"
 
     validate_share_root "$NFS_PATH"
-    lock_exports
+    lock_config exports
+
+    touch "$EXPORTS_FILE"
+    begin_edit "$EXPORTS_FILE"
 
     # Check if path already exists in exports
     if grep -qE "^[[:space:]]*${NFS_PATH}([[:space:]]|$)" "$EXPORTS_FILE" 2>/dev/null; then
@@ -127,7 +134,6 @@ PY
       chmod 777 "$NFS_PATH"
     fi
 
-    touch "$EXPORTS_FILE"
     read -ra CLIENTS <<< "$NFS_CLIENT"
     {
       printf '\n%s\t' "$NFS_PATH"
@@ -137,8 +143,8 @@ PY
         SEP=" "
       done
       printf '\n'
-    } >> "$EXPORTS_FILE"
-    reload_nfs
+    } >> "$WORK"
+    commit_exports
     ;;
 
   update)
@@ -148,16 +154,17 @@ PY
     NFS_PATH="$2"
     NFS_CLIENT="$3"
     NFS_OPTIONS="$4"
-    lock_exports
+    lock_config exports
 
-    python3 - "$NFS_PATH" "$NFS_CLIENT" "$NFS_OPTIONS" <<'PY'
-import sys, re
+    begin_edit "$EXPORTS_FILE"
+    SMBADMIN_CONF="$WORK" python3 - "$NFS_PATH" "$NFS_CLIENT" "$NFS_OPTIONS" <<'PY'
+import os, sys, re
 from pathlib import Path
 
 path = sys.argv[1]
 clients = sys.argv[2].split()
 options = sys.argv[3]
-exports = Path("/etc/exports")
+exports = Path(os.environ["SMBADMIN_CONF"])
 
 if not exports.exists():
     print("/etc/exports niet gevonden", file=sys.stderr)
@@ -193,20 +200,24 @@ for number in reversed(matches[1:]):
     del lines[number]
 exports.write_text("".join(lines), encoding="utf-8")
 PY
-    reload_nfs
+    if ! cmp -s "$WORK" "$TARGET"; then
+      commit_exports
+    fi
     ;;
 
   delete)
     validate_path "${2:-}"
     NFS_PATH="$2"
-    lock_exports
+    lock_config exports
 
-    python3 - "$NFS_PATH" <<'PY'
+    begin_edit "$EXPORTS_FILE"
+    SMBADMIN_CONF="$WORK" python3 - "$NFS_PATH" <<'PY'
+import os
 import sys
 from pathlib import Path
 
 path = sys.argv[1]
-exports = Path("/etc/exports")
+exports = Path(os.environ["SMBADMIN_CONF"])
 
 if not exports.exists():
     print("/etc/exports niet gevonden", file=sys.stderr)
@@ -230,7 +241,7 @@ if not found:
 
 exports.write_text("".join(result).rstrip("\n") + "\n", encoding="utf-8")
 PY
-    reload_nfs
+    commit_exports
     ;;
 
   *)

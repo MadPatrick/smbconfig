@@ -150,6 +150,13 @@ sudo bash install.sh password
 Zolang er geen wachtwoord is ingesteld, weigert de applicatie alle verzoeken. Een nieuwe map of NFS-export kan
 alleen onder `/media`, `/mnt`, `/srv` of `/home`. Systeemaccounts en systeemgroepen kunnen niet worden gewijzigd.
 
+## Reservekopieën
+
+Voor elke wijziging van `smb.conf`, `/etc/exports` of `/etc/fstab` komt er een kopie in `/var/backups/smbadmin`
+(de laatste 20 per bestand). Een configuratie die `testparm`, `exportfs` of `findmnt`/`mount` afkeurt, wordt niet
+bewaard. Opties die commando's uitvoeren (`panic action`, `passwd program`, `passwd chat`) pas je alleen nog met de
+hand aan in `smb.conf`.
+
 ## Belangrijk
 
 Gebruik dit bij voorkeur alleen intern of via VPN. De login gaat over HTTP onversleuteld. Gebruik HTTPS als je wachtwoorden invoert.

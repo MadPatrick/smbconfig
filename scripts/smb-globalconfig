@@ -5,29 +5,85 @@
 set -euo pipefail
 
 CMD="${1:-}"
+SMB_CONF="/etc/samba/smb.conf"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-safe"
 
 case "$CMD" in
   update)
     _json_tmp=$(mktemp)
-    trap 'rm -f "$_json_tmp"' EXIT
+    trap 'rm -f "$_json_tmp"; [[ -z "$WORK" ]] || rm -f "$WORK"' EXIT
     # Read JSON from stdin (passed via subprocess pipe, avoids bash expansion)
     cat > "$_json_tmp"
     if [ ! -s "$_json_tmp" ]; then
       echo "Geen JSON invoer ontvangen" >&2
       exit 1
     fi
-    python3 - "$_json_tmp" <<'PY'
-import sys, json
+    lock_config smb
+    begin_edit "$SMB_CONF"
+    SMBADMIN_CONF="$WORK" python3 - "$_json_tmp" <<'PY'
+import os, pwd, re, sys, json
 from pathlib import Path
 
 try:
     data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    conf_path = Path("/etc/samba/smb.conf")
+    conf_path = Path(os.environ["SMBADMIN_CONF"])
     if not conf_path.exists():
         print("smb.conf niet gevonden", file=sys.stderr)
         sys.exit(1)
 
     lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    # This script runs as root, so it enforces the allowed settings itself.
+    # Options that make Samba run commands (panic action, passwd program,
+    # passwd chat, ...) are deliberately missing.
+    allowed = {
+        "netbios name", "workgroup", "server string", "unix password sync",
+        "security", "ntlm auth", "guest account", "map to guest",
+        "bind interfaces only", "interfaces", "socket options",
+        "aio read size", "aio write size", "use sendfile", "min receivefile size",
+        "read raw", "write raw", "max xmit",
+        "change notify", "kernel change notify", "change notify timeout",
+        "oplocks", "level2 oplocks", "kernel oplocks",
+        "vfs objects", "map acl inherit", "store dos attributes",
+        "log level", "max log size", "logging", "log file",
+        "wins support", "local master", "preferred master", "domain master", "os level",
+        "force create mode", "force directory mode",
+        "server min protocol", "server max protocol",
+        "pam password change", "obey pam restrictions",
+    }
+
+    current = {}
+    section = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped[1:].split("]")[0].strip().lower()
+        elif section == "global" and "=" in stripped and not stripped.startswith(("#", ";")):
+            key, _, value = stripped.partition("=")
+            current[key.strip().lower()] = value.strip()
+
+    def refuse(message):
+        print(message, file=sys.stderr)
+        sys.exit(1)
+
+    for key, value in data.items():
+        if key not in allowed:
+            refuse(f"Instelling niet toegestaan: {key}")
+        if not isinstance(value, str) or any(c in value for c in "\n\r\0") or value.endswith("\\"):
+            refuse(f"Ongeldige waarde voor '{key}'")
+        if not value or value == current.get(key):
+            continue
+        if key == "vfs objects" and not re.fullmatch(r"[A-Za-z0-9_ ]+", value):
+            refuse("vfs objects mag alleen modulenamen bevatten")
+        if key == "log file" and (not re.fullmatch(r"/var/log/[A-Za-z0-9._%/-]+", value) or ".." in value):
+            refuse("log file moet onder /var/log staan")
+        if key == "guest account":
+            try:
+                uid = pwd.getpwnam(value).pw_uid
+            except KeyError:
+                refuse(f"Gebruiker bestaat niet: {value}")
+            if uid == 0:
+                refuse("guest account mag niet root zijn")
+
     result = []
     in_global = False
     handled = set()
@@ -73,8 +129,7 @@ except Exception as e:
     print(f"Onverwachte fout bij bijwerken smb.conf: {e}", file=sys.stderr)
     sys.exit(1)
 PY
-    testparm -s >/dev/null 2>&1 || true
-    systemctl reload smbd 2>/dev/null || systemctl restart smbd 2>/dev/null || true
+    commit_smb_conf
     ;;
 
   *)

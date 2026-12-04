@@ -12,6 +12,29 @@ set -euo pipefail
 
 CMD="${1:-}"
 FSTAB="/etc/fstab"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-safe"
+
+# Install the edited fstab. When findmnt or "mount -a" worked before and fail
+# now, put the old file back so a bad entry cannot block the next boot.
+commit_fstab() {
+  local output verify_ok=0 mount_ok=0
+  findmnt --verify --tab-file "$TARGET" >/dev/null 2>&1 && verify_ok=1
+  mount -a >/dev/null 2>&1 && mount_ok=1
+  if (( verify_ok )) && ! output=$(findmnt --verify --tab-file "$WORK" 2>&1); then
+    echo "De nieuwe fstab is afgekeurd, er is niets gewijzigd:" >&2
+    echo "$output" | tail -n 5 >&2
+    exit 1
+  fi
+  commit_edit
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if ! output=$(mount -a 2>&1) && (( mount_ok )); then
+    restore_backup
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "Mounten mislukt, de oude fstab is teruggezet:" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+}
 SAFE_UUID='^[0-9a-fA-F-]{1,36}$'
 SAFE_PATH='^/[a-zA-Z0-9._/\-]{1,240}$'
 SAFE_FSTYPE='^(ext2|ext3|ext4|xfs|btrfs|vfat|exfat|ntfs|ntfs-3g|f2fs|jfs|reiserfs|tmpfs|nfs|nfs4|cifs|auto|none|udf|iso9660|udf,iso9660)$'
@@ -168,6 +191,9 @@ PY
     FSTYPE="$4"
     OPTIONS="$5"
 
+    lock_config fstab
+    begin_edit "$FSTAB"
+
     # Check UUID is known to blkid
     if ! blkid -U "$UUID" >/dev/null 2>&1; then
       echo "UUID niet gevonden: $UUID" >&2
@@ -185,8 +211,8 @@ PY
     fi
 
     mkdir -p "$MOUNTPOINT"
-    printf '\nUUID=%s\t%s\t%s\t%s\t0 2\n' "$UUID" "$MOUNTPOINT" "$FSTYPE" "$OPTIONS" >> "$FSTAB"
-    mount -a 2>/dev/null || true
+    printf '\nUUID=%s\t%s\t%s\t%s\t0 2\n' "$UUID" "$MOUNTPOINT" "$FSTYPE" "$OPTIONS" >> "$WORK"
+    commit_fstab
     ;;
 
   update)
@@ -199,7 +225,10 @@ PY
     FSTYPE="$4"
     OPTIONS="$5"
 
-    python3 - "$UUID" "$MOUNTPOINT" "$FSTYPE" "$OPTIONS" <<'PY'
+    lock_config fstab
+    begin_edit "$FSTAB"
+    SMBADMIN_CONF="$WORK" python3 - "$UUID" "$MOUNTPOINT" "$FSTYPE" "$OPTIONS" <<'PY'
+import os
 import sys
 from pathlib import Path
 
@@ -207,7 +236,7 @@ uuid = sys.argv[1]
 mountpoint = sys.argv[2]
 fstype = sys.argv[3]
 options = sys.argv[4]
-fstab = Path("/etc/fstab")
+fstab = Path(os.environ["SMBADMIN_CONF"])
 
 if not fstab.exists():
     print("/etc/fstab niet gevonden", file=sys.stderr)
@@ -234,19 +263,22 @@ if not found:
 
 fstab.write_text("".join(result), encoding="utf-8")
 PY
-    mount -a 2>/dev/null || true
+    commit_fstab
     ;;
 
   remove)
     validate_uuid "${2:-}"
     UUID="$2"
 
-    python3 - "$UUID" <<'PY'
+    lock_config fstab
+    begin_edit "$FSTAB"
+    SMBADMIN_CONF="$WORK" python3 - "$UUID" <<'PY'
+import os
 import sys
 from pathlib import Path
 
 uuid = sys.argv[1]
-fstab = Path("/etc/fstab")
+fstab = Path(os.environ["SMBADMIN_CONF"])
 
 if not fstab.exists():
     print("/etc/fstab niet gevonden", file=sys.stderr)
@@ -270,6 +302,8 @@ if not found:
 
 fstab.write_text("".join(result).rstrip("\n") + "\n", encoding="utf-8")
 PY
+    commit_edit
+    systemctl daemon-reload >/dev/null 2>&1 || true
     ;;
 
   update-by-spec)
@@ -282,7 +316,10 @@ PY
     FSTYPE="$4"
     OPTIONS="$5"
 
-    python3 - "$SPEC" "$MOUNTPOINT" "$FSTYPE" "$OPTIONS" <<'PY'
+    lock_config fstab
+    begin_edit "$FSTAB"
+    SMBADMIN_CONF="$WORK" python3 - "$SPEC" "$MOUNTPOINT" "$FSTYPE" "$OPTIONS" <<'PY'
+import os
 import sys
 from pathlib import Path
 
@@ -290,7 +327,7 @@ spec = sys.argv[1]
 mountpoint = sys.argv[2]
 fstype = sys.argv[3]
 options = sys.argv[4]
-fstab = Path("/etc/fstab")
+fstab = Path(os.environ["SMBADMIN_CONF"])
 
 if not fstab.exists():
     print("/etc/fstab niet gevonden", file=sys.stderr)
@@ -317,19 +354,22 @@ if not found:
 
 fstab.write_text("".join(result), encoding="utf-8")
 PY
-    mount -a 2>/dev/null || true
+    commit_fstab
     ;;
 
   remove-by-spec)
     validate_spec "${2:-}"
     SPEC="$2"
 
-    python3 - "$SPEC" <<'PY'
+    lock_config fstab
+    begin_edit "$FSTAB"
+    SMBADMIN_CONF="$WORK" python3 - "$SPEC" <<'PY'
+import os
 import sys
 from pathlib import Path
 
 spec = sys.argv[1]
-fstab = Path("/etc/fstab")
+fstab = Path(os.environ["SMBADMIN_CONF"])
 
 if not fstab.exists():
     print("/etc/fstab niet gevonden", file=sys.stderr)
@@ -353,6 +393,8 @@ if not found:
 
 fstab.write_text("".join(result).rstrip("\n") + "\n", encoding="utf-8")
 PY
+    commit_edit
+    systemctl daemon-reload >/dev/null 2>&1 || true
     ;;
 
   *)

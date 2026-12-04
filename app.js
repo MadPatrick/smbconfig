@@ -54,10 +54,7 @@ const CONFIG_FIELDS = {
   "server min protocol": "cfg-server-min-protocol",
   "server max protocol": "cfg-server-max-protocol",
   "pam password change": "cfg-pam-password-change",
-  "passwd program": "cfg-passwd-program",
-  "passwd chat": "cfg-passwd-chat",
   "obey pam restrictions": "cfg-obey-pam-restrictions",
-  "panic action": "cfg-panic-action",
 };
 
 function validateName(value, field = "naam") {
@@ -203,7 +200,9 @@ function render() {
   document.getElementById("sharesTable").innerHTML = state.shares.map(s => {
     const sn = escapeHtml(s.name);
     const groupOptions = `<option value=""${!s.group ? ' selected' : ''}>-- geen groep --</option>` +
-      state.groups.map(g => `<option value="${escapeHtml(g.name)}"${s.group === g.name ? ' selected' : ''}>${escapeHtml(g.name)}</option>`).join("");
+      state.groups.map(g => `<option value="${escapeHtml(g.name)}"${s.group === g.name ? ' selected' : ''}>${escapeHtml(g.name)}</option>`).join("") +
+      (/^[A-Za-z0-9._-]+$/.test(s.group) && !state.groups.some(g => g.name === s.group)
+        ? `<option value="${escapeHtml(s.group)}" selected>${escapeHtml(s.group)}</option>` : "");
     return `
     <tr>
       <td class="mono">${sn}</td>
@@ -415,14 +414,18 @@ async function updateShare(sharename, silent = false) {
     if (group) validateName(group, "groepsnaam");
     await api("POST", `/shares/${encodeURIComponent(sharename)}/update`, { group, read_only, browseable, guest_ok, oplocks, level2_oplocks, change_notify });
     if (!silent) alertMsg("success", `Share ${escapeHtml(sharename)} opgeslagen`);
-  } catch (e) { alertMsg("danger", e.message); return; }
+  } catch (e) { alertMsg("danger", `${sharename}: ${e.message}`); return false; }
   if (!silent) await loadAll(true);
+  return true;
 }
 
 async function updateAllShares() {
   try {
-    await Promise.all(state.shares.map(s => updateShare(s.name, true)));
-    alertMsg("success", "Alle shares opgeslagen");
+    let failed = false;
+    for (const s of state.shares) {
+      if (!await updateShare(s.name, true)) failed = true;
+    }
+    if (!failed) alertMsg("success", "Alle shares opgeslagen");
   } catch (e) { alertMsg("danger", e.message); return; }
   await loadAll(true);
 }
@@ -439,8 +442,24 @@ async function deleteShare(sharename) {
 function fillSmbConfigForm(cfg) {
   for (const [key, id] of Object.entries(CONFIG_FIELDS)) {
     const el = document.getElementById(id);
-    if (el) el.value = cfg[key] || "";
+    if (el) setFieldValue(el, cfg[key] || "");
   }
+}
+
+// A select silently becomes empty for a value it does not offer, and saving
+// would then delete the setting. Match without case, otherwise add the value.
+function setFieldValue(el, value) {
+  if (el.tagName === "SELECT" && value) {
+    let option = Array.from(el.options).find(o => o.value.toLowerCase() === value.toLowerCase());
+    if (!option) {
+      option = document.createElement("option");
+      option.value = value;
+      option.text = value;
+      el.appendChild(option);
+    }
+    option.value = value;
+  }
+  el.value = value;
 }
 
 async function saveSmbConfig() {
@@ -478,14 +497,19 @@ async function updateNfsExport(path, silent = false) {
     const options = document.getElementById("no-" + eid).value.trim();
     await api("POST", "/nfs/update", { path, client, options });
     if (!silent) alertMsg("success", `NFS export ${escapeHtml(path)} opgeslagen`);
-  } catch (e) { alertMsg("danger", e.message); return; }
+  } catch (e) { alertMsg("danger", `${path}: ${e.message}`); return false; }
   if (!silent) await loadAll(true);
+  return true;
 }
 
 async function updateAllNfsExports() {
   try {
     // One at a time, and skip exports the page cannot edit (different options per client)
-    for (const e of (state.nfs || []).filter(x => !x.mixed)) await updateNfsExport(e.path, true);
+    let failed = false;
+    for (const e of (state.nfs || []).filter(x => !x.mixed)) {
+      if (!await updateNfsExport(e.path, true)) failed = true;
+    }
+    if (failed) return;
     alertMsg("success", "Alle NFS exports opgeslagen");
   } catch (e) { alertMsg("danger", e.message); return; }
   await loadAll(true);
