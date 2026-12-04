@@ -99,8 +99,7 @@ SMB_CONF_KEYS = frozenset([
     "wins support", "local master", "preferred master", "domain master", "os level",
     "force create mode", "force directory mode",
     "server min protocol", "server max protocol",
-    "pam password change", "passwd program", "passwd chat", "obey pam restrictions",
-    "panic action",
+    "pam password change", "obey pam restrictions",
 ])
 
 SAFE_CONFIG_VALUE = re.compile(r"^[^\n\r\x00#;]{0,500}$")

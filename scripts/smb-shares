@@ -10,6 +10,7 @@ CMD="${1:-}"
 SAFE_NAME='^[a-zA-Z0-9._-]{1,32}$'
 SAFE_PATH='^/[a-zA-Z0-9._/-]{1,240}$'
 SMB_CONF="/etc/samba/smb.conf"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-safe"
 
 validate_name() {
   if ! [[ "${1:-}" =~ $SAFE_NAME ]]; then
@@ -49,6 +50,13 @@ case "$CMD" in
     fi
 
     validate_share_root "$SHARE_PATH"
+    lock_config smb
+    if grep -q "^\[$SHARE_NAME\]" "$SMB_CONF" 2>/dev/null; then
+      echo "Share bestaat al in smb.conf: $SHARE_NAME" >&2
+      exit 1
+    fi
+    begin_edit "$SMB_CONF"
+
     mkdir -p "$SHARE_PATH"
     if [[ "$GROUP_NAME" != "none" ]]; then
       chown root:"$GROUP_NAME" "$SHARE_PATH"
@@ -57,15 +65,9 @@ case "$CMD" in
       chmod 0755 "$SHARE_PATH"
     fi
 
-    # Check if share section already exists in smb.conf
-    if grep -q "^\[$SHARE_NAME\]" "$SMB_CONF" 2>/dev/null; then
-      echo "Share bestaat al in smb.conf: $SHARE_NAME" >&2
-      exit 1
-    fi
-
     # Append share section directly to smb.conf
     if [[ "$GROUP_NAME" != "none" ]]; then
-      cat >> "$SMB_CONF" <<EOF
+      cat >> "$WORK" <<EOF
 
 [$SHARE_NAME]
    path = $SHARE_PATH
@@ -77,7 +79,7 @@ case "$CMD" in
    directory mask = 2770
 EOF
     else
-      cat >> "$SMB_CONF" <<EOF
+      cat >> "$WORK" <<EOF
 
 [$SHARE_NAME]
    path = $SHARE_PATH
@@ -88,8 +90,7 @@ EOF
 EOF
     fi
 
-    testparm -s >/dev/null 2>&1 || true
-    systemctl reload smbd 2>/dev/null || systemctl restart smbd 2>/dev/null || true
+    commit_smb_conf
     ;;
 
   list)
@@ -145,7 +146,13 @@ PY
       getent group "$GROUP_NAME" >/dev/null
     fi
 
-    python3 - "$SHARE_NAME" "$GROUP_NAME" "$READ_ONLY" "$BROWSEABLE" "$GUEST_OK" "$LEVEL2_OPLOCKS" "$CHANGE_NOTIFY" "$OPLOCKS" <<'PY'
+    lock_config smb
+    begin_edit "$SMB_CONF"
+
+    SMBADMIN_CONF="$WORK" python3 - "$SHARE_NAME" "$GROUP_NAME" "$READ_ONLY" "$BROWSEABLE" "$GUEST_OK" "$LEVEL2_OPLOCKS" "$CHANGE_NOTIFY" "$OPLOCKS" <<'PY'
+import grp
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -158,7 +165,7 @@ try:
     level2_oplocks = sys.argv[6]
     change_notify = sys.argv[7]
     oplocks = sys.argv[8]
-    conf_path = Path("/etc/samba/smb.conf")
+    conf_path = Path(os.environ["SMBADMIN_CONF"])
     if not conf_path.exists():
         print("smb.conf niet gevonden", file=sys.stderr)
         sys.exit(1)
@@ -172,12 +179,31 @@ try:
         "level2 oplocks": level2_oplocks if level2_oplocks in ("yes", "no") else None,
         "change notify": change_notify if change_notify in ("yes", "no") else None,
     }
-    if group not in ("none", ""):
+    # Access rules are only touched when the chosen group really changes, so
+    # hand written "valid users" lines and masks survive a normal save.
+    valid_users = ""
+    inside = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            inside = stripped == f"[{name}]"
+        elif inside and "=" in stripped and stripped.split("=", 1)[0].strip().lower() == "valid users":
+            valid_users = stripped.split("=", 1)[1].strip()
+    single = re.fullmatch(r"@([A-Za-z0-9._-]+)", valid_users)
+    current_group = single.group(1) if single else ""
+
+    def is_regular_group(value):
+        try:
+            return 1000 <= grp.getgrnam(value).gr_gid <= 59999
+        except KeyError:
+            return False
+
+    if group not in ("none", "") and group != current_group:
         desired["valid users"] = f"@{group}"
         desired["force group"] = group
         desired["create mask"] = "0660"
         desired["directory mask"] = "2770"
-    else:
+    elif group in ("none", "") and current_group and is_regular_group(current_group):
         desired["valid users"] = None
         desired["force group"] = None
         desired["create mask"] = "0644"
@@ -237,21 +263,23 @@ except Exception as e:
     print(f"Onverwachte fout bij bijwerken share: {e}", file=sys.stderr)
     sys.exit(1)
 PY
-    testparm -s >/dev/null 2>&1 || true
-    systemctl reload smbd 2>/dev/null || systemctl restart smbd 2>/dev/null || true
+    commit_smb_conf
     ;;
 
   delete)
     validate_name "${2:-}"
     SHARE_NAME="$2"
     # Remove share section from smb.conf
-    python3 - "$SHARE_NAME" <<'PY'
+    lock_config smb
+    begin_edit "$SMB_CONF"
+    SMBADMIN_CONF="$WORK" python3 - "$SHARE_NAME" <<'PY'
+import os
 import sys
 from pathlib import Path
 
 try:
     name = sys.argv[1]
-    conf = Path("/etc/samba/smb.conf")
+    conf = Path(os.environ["SMBADMIN_CONF"])
     if not conf.exists():
         print("smb.conf niet gevonden", file=sys.stderr)
         sys.exit(1)
@@ -281,8 +309,7 @@ except Exception as e:
     print(f"Onverwachte fout bij verwijderen share: {e}", file=sys.stderr)
     sys.exit(1)
 PY
-    testparm -s >/dev/null 2>&1 || true
-    systemctl reload smbd 2>/dev/null || systemctl restart smbd 2>/dev/null || true
+    commit_smb_conf
     ;;
 
   *)

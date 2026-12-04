@@ -1,0 +1,51 @@
+# shellcheck shell=bash
+# Shared helpers for the root scripts: one writer at a time, edit a copy,
+# keep a backup of every file that gets replaced. Source this, do not run it.
+
+BACKUP_DIR="/var/backups/smbadmin"
+LOCK_DIR="/run/lock"
+KEEP_BACKUPS=20
+WORK=""
+
+trap '[[ -z "$WORK" ]] || rm -f "$WORK"' EXIT
+
+lock_config() {
+  exec 9>"$LOCK_DIR/smbadmin-$1.lock"
+  flock 9
+}
+
+# begin_edit <file>: WORK is a copy to change, TARGET the real file
+begin_edit() {
+  TARGET=$(readlink -f -- "$1")
+  WORK=$(mktemp "$TARGET.smbadmin.XXXXXX")
+  cp -p -- "$TARGET" "$WORK"
+}
+
+# commit_edit: back up TARGET and replace it with WORK. LAST_BACKUP is the copy.
+commit_edit() {
+  local name
+  name=$(basename "$TARGET")
+  install -d -m 700 "$BACKUP_DIR"
+  LAST_BACKUP="$BACKUP_DIR/$name.$(date +%Y%m%d-%H%M%S-%N)"
+  cp -p -- "$TARGET" "$LAST_BACKUP"
+  mv -f -- "$WORK" "$TARGET"
+  WORK=""
+  # shellcheck disable=SC2012
+  ls -1t "$BACKUP_DIR/$name".* 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm -f --
+}
+
+restore_backup() {
+  cp -p -- "$LAST_BACKUP" "$TARGET"
+}
+
+# Only install an smb.conf that testparm accepts
+commit_smb_conf() {
+  local output
+  if ! output=$(testparm -s "$WORK" 2>&1 >/dev/null); then
+    echo "testparm keurt de nieuwe configuratie af, er is niets gewijzigd:" >&2
+    echo "$output" | tail -n 5 >&2
+    exit 1
+  fi
+  commit_edit
+  systemctl reload smbd 2>/dev/null || systemctl restart smbd 2>/dev/null || true
+}
