@@ -11,6 +11,21 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+AUTH_FILE="/etc/smbadmin/auth"
+
+set_password() {
+  install -d -m 750 -o root -g www-data "$(dirname "$AUTH_FILE")"
+  "$INSTALL_DIR/api/venv/bin/python" "$SCRIPT_DIR/api/set_password.py" "$AUTH_FILE"
+  chown root:www-data "$AUTH_FILE"
+  chmod 640 "$AUTH_FILE"
+}
+
+# Wachtwoord van de webinterface instellen of wijzigen
+if [[ "${1:-}" == "password" ]]; then
+  set_password
+  exit 0
+fi
+
 # Snelle update-modus: bestanden verversen zonder volledige herinstallatie
 if [[ "${1:-}" == "update" ]]; then
   echo "=== SMB WebAdmin update ==="
@@ -27,6 +42,9 @@ if [[ "${1:-}" == "update" ]]; then
   chmod 440 /etc/sudoers.d/smb-webadmin
   systemd-run --on-active=5 systemctl restart smb-webadmin
   echo "✓ Update klaar – service wordt over 5 seconden herstart."
+  if [[ ! -s "$AUTH_FILE" ]]; then
+    echo "! Nog geen wachtwoord ingesteld. Voer uit: sudo bash $SCRIPT_DIR/install.sh password"
+  fi
   exit 0
 fi
 
@@ -60,6 +78,15 @@ echo "→ Sudoers instellen..."
 visudo -cf "$INSTALL_DIR/config/sudoers-smb-webadmin"
 cp "$INSTALL_DIR/config/sudoers-smb-webadmin" /etc/sudoers.d/smb-webadmin
 chmod 440 /etc/sudoers.d/smb-webadmin
+
+# Wachtwoord voor de webinterface
+if [[ ! -s "$AUTH_FILE" ]]; then
+  if [[ -t 0 ]]; then
+    set_password
+  else
+    echo "! Stel later een wachtwoord in: sudo bash $SCRIPT_DIR/install.sh password"
+  fi
+fi
 
 # 5. Systemd service instellen
 echo "→ Service instellen en starten..."

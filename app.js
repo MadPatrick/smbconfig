@@ -73,7 +73,10 @@ function validatePath(value) {
 async function api(method, path, body) {
   const opts = {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: {
+      "X-Requested-With": "smbadmin",
+      ...(body ? { "Content-Type": "application/json" } : {})
+    },
     body: body ? JSON.stringify(body) : undefined
   };
   const res = await fetch(API + path, opts);
@@ -245,8 +248,8 @@ function render() {
     return `
     <tr>
       <td class="mono">${ep}</td>
-      <td><input type="text" class="form-control form-control-sm" id="nc-${eid}" value="${escapeHtml(e.client)}"></td>
-      <td><input type="text" class="form-control form-control-sm" id="no-${eid}" value="${escapeHtml(e.options)}"></td>
+      <td><input type="text" class="form-control form-control-sm" id="nc-${eid}" value="${escapeHtml(e.client)}"${e.mixed ? ' disabled title="Verschillende opties per client: pas /etc/exports handmatig aan"' : ""}></td>
+      <td><input type="text" class="form-control form-control-sm" id="no-${eid}" value="${escapeHtml(e.options)}"${e.mixed ? " disabled" : ""}></td>
       <td>
         <button class="btn btn-sm btn-outline-danger" onclick="deleteNfsExport('${ep}')">Verwijderen</button>
       </td>
@@ -481,7 +484,8 @@ async function updateNfsExport(path, silent = false) {
 
 async function updateAllNfsExports() {
   try {
-    await Promise.all((state.nfs || []).map(e => updateNfsExport(e.path, true)));
+    // One at a time, and skip exports the page cannot edit (different options per client)
+    for (const e of (state.nfs || []).filter(x => !x.mixed)) await updateNfsExport(e.path, true);
     alertMsg("success", "Alle NFS exports opgeslagen");
   } catch (e) { alertMsg("danger", e.message); return; }
   await loadAll(true);

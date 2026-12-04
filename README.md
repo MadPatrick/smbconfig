@@ -139,8 +139,18 @@ sudo journalctl -u smb-webadmin -f
 sudo systemctl restart smb-webadmin
 ```
 
+## Inloggen
+
+De webinterface vraagt om een gebruikersnaam en wachtwoord. Stel dit in (of wijzig het) met:
+
+```bash
+sudo bash install.sh password
+```
+
+Zolang er geen wachtwoord is ingesteld, weigert de applicatie alle verzoeken. Een nieuwe map of NFS-export kan
+alleen onder `/media`, `/mnt`, `/srv` of `/home`. Systeemaccounts en systeemgroepen kunnen niet worden gewijzigd.
+
 ## Belangrijk
 
-Gebruik dit bij voorkeur alleen intern of via VPN. Stel Apache Basic Auth of een andere login
-in voor de applicatie (zie `config/apache-smb-webadmin.conf`). Gebruik HTTPS als je wachtwoorden invoert.
+Gebruik dit bij voorkeur alleen intern of via VPN. De login gaat over HTTP onversleuteld. Gebruik HTTPS als je wachtwoorden invoert.
 

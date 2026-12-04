@@ -1,4 +1,5 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
+from werkzeug.security import check_password_hash
 import os
 import subprocess
 import re
@@ -8,6 +9,32 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parents[1]
 
 app = Flask(__name__, static_folder=str(BASE_DIR), static_url_path="")
+
+AUTH_FILE = Path(os.environ.get("SMBADMIN_AUTH_FILE", "/etc/smbadmin/auth"))
+CSRF_HEADER_VALUE = "smbadmin"
+
+def read_credentials():
+    try:
+        user, _, password_hash = AUTH_FILE.read_text(encoding="utf-8").strip().partition(":")
+    except OSError:
+        return None
+    return (user, password_hash) if user and password_hash else None
+
+@app.before_request
+def require_login():
+    credentials = read_credentials()
+    if credentials is None:
+        message = "Nog geen wachtwoord ingesteld. Voer op de server uit: sudo bash install.sh password"
+        return jsonify({"error": message}), 503
+    auth = request.authorization
+    if (not auth or auth.type != "basic" or auth.username != credentials[0]
+            or not check_password_hash(credentials[1], auth.password or "")):
+        return Response("Inloggen vereist", 401, {"WWW-Authenticate": 'Basic realm="SMB WebAdmin"'})
+    # A custom header cannot be sent cross-origin without a CORS preflight, which
+    # we never allow. This stops other websites from reusing the browser's login.
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("X-Requested-With") != CSRF_HEADER_VALUE:
+        return jsonify({"error": "Verzoek geweigerd, ververs de pagina"}), 403
+    return None
 
 SAFE_NAME = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
 SAFE_PATH = re.compile(r"^/[a-zA-Z0-9._/\-]{1,240}$")
@@ -307,9 +334,11 @@ def delete_share(sharename):
     return jsonify({"ok": True})
 
 def validate_nfs_client(value):
-    if not value or not SAFE_NFS_CLIENT.match(value):
+    """One or more clients, separated by spaces or commas."""
+    clients = [c for c in re.split(r"[\s,]+", value or "") if c]
+    if not clients or not all(SAFE_NFS_CLIENT.fullmatch(c) for c in clients):
         raise ValueError("Ongeldige NFS client")
-    return value
+    return " ".join(clients)
 
 def validate_nfs_options(value):
     if not value or not SAFE_NFS_OPTIONS.match(value):
